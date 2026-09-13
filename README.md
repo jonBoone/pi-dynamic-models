@@ -6,10 +6,13 @@ Instead of maintaining a static `~/.pi/agent/models.json`, you keep a small endp
 
 ## Getting started
 
-1. Install or symlink the extension into Pi.
-2. Create `~/.pi/agent/dynamic-models.json`.
-3. Add a minimal endpoint config.
-4. Run `/dynamic-models-reload` in Pi.
+```bash
+pi install npm:pi-dynamic-models
+```
+
+Run `/reload` if Pi is already running, then `/dynamic-models-config` and choose **Add endpoint**. Enter a name and the endpoint's OpenAI-compatible base URL, then choose authentication if needed. Models and advertised parameters are discovered immediately; there is no model list to maintain.
+
+The command creates `~/.pi/agent/dynamic-models.json` automatically. You can also create or edit this file manually, then run `/dynamic-models-reload`.
 
 Minimal config example:
 
@@ -47,24 +50,18 @@ If your endpoint requires bearer auth, the smallest useful version is:
 - filters out embedding models by default
 - supports provider-level defaults and per-model overrides
 - supports auth via bearer token, custom headers, env vars, and shell commands
-- exposes commands for reload, status, and context probing
-- logs refresh/probe activity to `~/.pi/agent/dynamic-models.log`
+- exposes commands for reload and status
+- logs refresh activity to `~/.pi/agent/dynamic-models.log`
 - supports verbose debug logging with `PI_DYNAMIC_MODELS_DEBUG=1`
 
 ## Commands
 
+- `/dynamic-models-config`
+  - add, edit, or remove endpoints interactively and refresh discovery immediately
 - `/dynamic-models-reload`
   - reloads endpoints from config and re-registers providers
 - `/dynamic-models-status`
   - shows all currently discovered providers and models, including known metadata
-  - includes cached probed context windows when available
-- `/dynamic-models-probe-context`
-  - WARNING: do not casually try this command
-  - it has a high chance of keeping your backend very busy for 15-30 minutes
-  - prompt cancellation does not work reliably on many backends
-  - probes the currently selected model if it belongs to a provider managed by this extension
-  - always performs a fresh probe when explicitly invoked
-  - updates the cached probe result used by status output
 
 ## How it works
 
@@ -80,19 +77,46 @@ If an endpoint is removed from config, its provider is unregistered on the next 
 
 ## Installation
 
-### Quick test
+Install from npm:
 
 ```bash
-pi -e ~/Documents/code/pi-dynamic-models
+pi install npm:pi-dynamic-models
 ```
 
-### Recommended
-
-Put the project in Pi's extension discovery directory so `/reload` works naturally:
+Alternatively, install directly from GitHub:
 
 ```bash
-ln -s ~/Documents/code/pi-dynamic-models ~/.pi/agent/extensions/pi-dynamic-models
+pi install git:github.com/apetersson/pi-dynamic-models
 ```
+
+For local development:
+
+```bash
+pi install /absolute/path/to/pi-dynamic-models
+```
+
+Run `/reload` in Pi after installing or changing the extension.
+Requires Node.js 22.19.0 or newer and `@earendil-works/pi-coding-agent`.
+
+To try the extension without installing it, run from this checkout:
+
+```bash
+pi -e ./src/index.ts
+```
+
+## Manage endpoints in Pi
+
+Run `/dynamic-models-config` in an interactive Pi session:
+
+- **Add endpoint** asks for a unique provider name, base URL (for example `http://localhost:8000/v1`), and optional bearer authentication using an environment variable.
+- **Edit endpoint** lets you change its name, base URL, custom models URL, authentication, API, or enabled state. Existing custom headers, filters, defaults, and model overrides are preserved.
+- **Remove endpoint** asks for confirmation, saves the change, and unregisters the provider.
+
+Changes are saved to the configured JSON path and discovery runs immediately. Cancel a dialog to leave the file unchanged. If discovery fails, the endpoint remains saved so you can correct it or retry with `/dynamic-models-reload`.
+
+Model IDs, context windows, output limits, input modalities, reasoning support, pricing, and compatibility flags are read from the model-list response when available. Missing values use defaults (128,000 context tokens, 16,384 output tokens, text input, no reasoning, and zero reported cost); these are fallback settings, not measured capabilities. The extension does not probe context limits or send test completions. Use the JSON configuration for custom headers, filters, and model overrides.
+
+New endpoints use the OpenAI chat completions API. For a Responses endpoint, change **API** to `openai-responses`. Authentication environment variables must be available to the running Pi process.
 
 ## Configuration
 
@@ -262,53 +286,8 @@ When an endpoint does not return enough metadata, `defaults` and `modelOverrides
 - per-provider metadata such as base URL, models URL, API type, authHeader
 - every discovered model
 - known metadata for each model
-- cached probed context window if available
 - skipped providers
 - errors from the last refresh
-
-## Context probing
-
-### Warning
-
-Do **not** casually try `/dynamic-models-probe-context`.
-
-It has a high chance of keeping your backend very busy for 15-30 minutes, because prompt cancellation does not work reliably on many backends.
-
-`/dynamic-models-probe-context` tries to estimate the effective context window of the currently selected dynamic model.
-
-What it does:
-
-- probes only the current model
-- refuses to probe models not managed by this extension
-- writes the result to the local probe cache
-- logs the result to the extension log file
-
-Probe cache path:
-
-```text
-~/.pi/agent/dynamic-models-cache.json
-```
-
-### Important caveats
-
-Context probing is inherently approximate.
-
-Why:
-
-- providers validate actual tokenizer tokens, while the extension sends a synthetic prompt
-- some providers expose a hard context error, others fail in less predictable ways
-- some backends may continue processing after the client disconnects
-- some failures are memory/load-related rather than pure context-length failures
-
-In other words, the probe result is best interpreted as an **effective operational context window**, not an exact architectural maximum.
-
-### Backend caveat: disconnect behavior
-
-The extension aggressively aborts successful probe requests on the client side, but not all backends stop immediately when the client disconnects.
-
-For some servers, especially large local inference backends, a large probe request may still continue prompt processing briefly even after the client has aborted the request.
-
-If your backend behaves this way, avoid relying on probe results as a zero-cost operation.
 
 ## Logging
 
@@ -322,8 +301,6 @@ The extension appends:
 
 - refresh summaries
 - discovery errors
-- probe successes
-- probe failures
 
 Enable verbose console debugging with:
 
@@ -336,8 +313,6 @@ This adds debug output for:
 - refresh start/finish
 - endpoint discovery attempts
 - model counts
-- probe requests and refinement steps
-- cache hits / forced reprobes
 - error context
 
 ## Notes
@@ -345,8 +320,6 @@ This adds debug output for:
 - embedding models are excluded by default because Pi expects chat/tool-capable models
 - the extension refreshes on startup and on `session_start`
 - disappearing endpoints are unregistered automatically
-- the probe command re-probes even if a cached result already exists
-- the status command shows cached probed context if available
 
 ## Development
 
@@ -356,10 +329,10 @@ Install dependencies:
 npm install
 ```
 
-Run tests:
+Run TypeScript checks and tests:
 
 ```bash
-npm test
+npm run verify
 ```
 
 Coverage:
@@ -368,13 +341,26 @@ Coverage:
 npm run test:coverage
 ```
 
+## Publishing
+
+From a clean checkout with dependencies installed:
+
+```bash
+npm ci
+npm run verify
+npm publish --dry-run
+npm publish
+```
+
+Publishing runs TypeScript checks and tests automatically. The npm package contains the TypeScript extension, README, example configuration, and license. Pi loads the source directly; no build step is required. For subsequent releases, bump the version before publishing.
+
 ## Repository structure
 
-- `index.ts`: extension implementation
+- `src/index.ts`: extension implementation
 - `dynamic-models.example.json`: minimal example config
 - `test/`: tests
 - `package.json`: extension package metadata and scripts
 
 ## License
 
-No license has been added yet.
+[MIT](LICENSE)

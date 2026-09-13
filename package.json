@@ -1,19 +1,53 @@
 {
   "name": "pi-dynamic-models",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "check": "tsc --noEmit",
+    "verify": "npm run check && npm test",
+    "prepublishOnly": "npm run verify"
   },
   "devDependencies": {
-    "@vitest/coverage-v8": "^4.1.0",
-    "vitest": "^4.1.0"
+    "@earendil-works/pi-coding-agent": "^0.84.4",
+    "@types/node": "^22.20.1",
+    "@vitest/coverage-v8": "^4.1.11",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.11"
   },
   "pi": {
     "extensions": [
-      "./index.ts"
+      "./src/index.ts"
     ]
-  }
+  },
+  "description": "Discover models from OpenAI-compatible endpoints and register them dynamically in Pi",
+  "keywords": [
+    "pi-package",
+    "extension",
+    "models",
+    "openai-compatible"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/apetersson/pi-dynamic-models.git"
+  },
+  "homepage": "https://github.com/apetersson/pi-dynamic-models#readme",
+  "bugs": "https://github.com/apetersson/pi-dynamic-models/issues",
+  "files": [
+    "src",
+    "README.md",
+    "dynamic-models.example.json",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT"
 }

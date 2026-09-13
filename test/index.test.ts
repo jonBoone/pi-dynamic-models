@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,7 +32,7 @@ async function loadModule(config: unknown) {
   vi.resetModules();
   vi.stubEnv("HOME", paths.homeDir);
   vi.stubEnv("PI_DYNAMIC_MODELS_CONFIG", paths.configPath);
-  const mod = await import("../index.ts");
+  const mod = await import("../src/index.ts");
   return { ...paths, mod };
 }
 
@@ -63,6 +63,9 @@ function createPiMock() {
 function createCommandContext(overrides: Record<string, unknown> = {}) {
   const ui = {
     notify: vi.fn(),
+    select: vi.fn(),
+    input: vi.fn(),
+    confirm: vi.fn(),
     setStatus: vi.fn(),
     setWorkingMessage: vi.fn(),
   };
@@ -268,37 +271,6 @@ describe("pi-dynamic-models", () => {
     expect(parseModelsPayload("invalid")).toEqual([]);
   });
 
-  it("returns cached probe results without making network requests", async () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-    const { agentDir, mod } = await loadModule({ endpoints: [] });
-
-    await mod.__test__.writeProbeCache({
-      "demo:model-a": {
-        contextWindow: 8192,
-        discoveredAt: "2026-03-17T12:00:00.000Z",
-        endpointName: "demo",
-        modelId: "model-a",
-      },
-    });
-
-    expect(agentDir.endsWith(join(".pi", "agent"))).toBe(true);
-
-    const result = await mod.__test__.probeContextWindow("model-a", {
-      name: "demo",
-      baseUrl: "https://example.com/v1",
-    });
-
-    expect(result).toEqual({
-      modelId: "model-a",
-      contextWindow: 8192,
-      iterations: 0,
-      durationMs: 0,
-      fromCache: true,
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("registers providers on startup and shows rich status output", async () => {
     const fetchMock = vi.fn(async () =>
       jsonResponse({
@@ -321,7 +293,7 @@ describe("pi-dynamic-models", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const { agentDir, mod } = await loadModule({
+    const { mod } = await loadModule({
       endpoints: [
         {
           name: "demo",
@@ -362,23 +334,6 @@ describe("pi-dynamic-models", () => {
       ],
     });
 
-    await writeFile(
-      join(agentDir, "dynamic-models-cache.json"),
-      JSON.stringify(
-        {
-          "demo:gpt-4o": {
-            contextWindow: 262144,
-            discoveredAt: "2026-03-17T12:34:56.000Z",
-            endpointName: "demo",
-            modelId: "gpt-4o",
-          },
-        },
-        null,
-        2,
-      ),
-      "utf8",
-    );
-
     const statusHandler = pi.commands.get("dynamic-models-status")?.handler;
     const ctx = createCommandContext();
     await statusHandler([], ctx);
@@ -394,7 +349,6 @@ describe("pi-dynamic-models", () => {
     expect(statusText).toContain("baseUrl: https://example.com/v1");
     expect(statusText).toContain("modelsUrl: https://example.com/v1/models");
     expect(statusText).toContain("- gpt-4o (GPT 4o)");
-    expect(statusText).toContain("probedContextWindow: 262,144");
   });
 
   it("shows skipped endpoints and refresh errors in status output", async () => {
@@ -478,26 +432,85 @@ describe("pi-dynamic-models", () => {
     expect(statusText).toContain("- demo");
   });
 
-  it("warns clearly when probing a model not managed by the extension", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: [] })));
+  it("registers configuration, reload, and status commands", async () => {
     const { mod } = await loadModule({ endpoints: [] });
     const pi = createPiMock();
     await mod.default(pi as any);
-
-    const probeHandler = pi.commands.get("dynamic-models-probe-context")?.handler;
-    const ctx = createCommandContext({
-      model: {
-        provider: "other",
-        id: "model-a",
-        contextWindow: 8192,
-      },
-    });
-
-    await probeHandler([], ctx);
-
-    expect(ctx.ui.notify).toHaveBeenCalledWith(
-      "dynamic models: current model other/model-a is not managed by this extension; no probing was attempted",
-      "warning",
-    );
+    expect([...pi.commands.keys()].sort()).toEqual([
+      "dynamic-models-config",
+      "dynamic-models-reload",
+      "dynamic-models-status",
+    ]);
   });
+  it("creates missing config and discovers model parameters after adding an endpoint", async () => {
+    const { configPath, mod } = await loadModule({});
+    await rm(configPath);
+    const fetchMock = vi.fn(async () => jsonResponse({ data: [{ id: "auto-model", context_length: 65536, max_tokens: 4096 }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const pi = createPiMock();
+    await mod.default(pi as any);
+    const ctx = createCommandContext();
+    ctx.ui.select.mockResolvedValueOnce("Add endpoint").mockResolvedValueOnce("None");
+    ctx.ui.input.mockResolvedValueOnce("local").mockResolvedValueOnce("http://localhost:8000/v1");
+    await pi.commands.get("dynamic-models-config").handler("", ctx);
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ endpoints: [{ name: "local", baseUrl: "http://localhost:8000/v1", authHeader: false }] });
+    expect(pi.providers.get("local").models[0]).toMatchObject({ id: "auto-model", contextWindow: 65536, maxTokens: 4096 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("edits an endpoint while preserving custom configuration", async () => {
+    const config = { custom: true, endpoints: [{ name: "old", baseUrl: "http://localhost/v1", headers: { "x-custom": "value" }, defaults: { contextWindow: 8192 } }] };
+    const { configPath, mod } = await loadModule(config);
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: [{ id: "model" }] })));
+    const pi = createPiMock();
+    await mod.default(pi as any);
+    const ctx = createCommandContext();
+    ctx.ui.select.mockResolvedValueOnce("Edit endpoint").mockResolvedValueOnce("1. old").mockResolvedValueOnce("Name");
+    ctx.ui.input.mockResolvedValueOnce("new");
+    await pi.commands.get("dynamic-models-config").handler("", ctx);
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ ...config, endpoints: [{ ...config.endpoints[0], name: "new" }] });
+    expect(pi.unregisterProvider).toHaveBeenCalledWith("old");
+    expect(pi.providers.has("new")).toBe(true);
+  });
+
+  it("removes endpoints and unregisters their providers", async () => {
+    const { configPath, mod } = await loadModule({ endpoints: [{ name: "local", baseUrl: "http://localhost/v1" }] });
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: [{ id: "model" }] })));
+    const pi = createPiMock();
+    await mod.default(pi as any);
+    const ctx = createCommandContext();
+    ctx.ui.select.mockResolvedValueOnce("Remove endpoint").mockResolvedValueOnce("1. local");
+    ctx.ui.confirm.mockResolvedValueOnce(true);
+    await pi.commands.get("dynamic-models-config").handler("", ctx);
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ endpoints: [] });
+    expect(pi.unregisterProvider).toHaveBeenCalledWith("local");
+  });
+
+  it.each([undefined, "ftp://invalid"])('does not save cancelled or invalid additions (%s)', async (url) => {
+    const { configPath, mod } = await loadModule({ endpoints: [] });
+    const original = await readFile(configPath, "utf8");
+    const pi = createPiMock();
+    await mod.default(pi as any);
+    const ctx = createCommandContext();
+    ctx.ui.select.mockResolvedValueOnce("Add endpoint").mockResolvedValueOnce("None");
+    ctx.ui.input.mockResolvedValueOnce("local").mockResolvedValueOnce(url);
+    await pi.commands.get("dynamic-models-config").handler("", ctx);
+    expect(await readFile(configPath, "utf8")).toBe(original);
+  });
+
+  it("refuses to overwrite configuration changed while a dialog is open", async () => {
+    const { configPath, mod } = await loadModule({ endpoints: [] });
+    const pi = createPiMock();
+    await mod.default(pi as any);
+    const ctx = createCommandContext();
+    ctx.ui.select.mockResolvedValueOnce("Add endpoint").mockImplementationOnce(async () => {
+      await writeFile(configPath, '{"endpoints":[],"external":true}');
+      return "None";
+    });
+    ctx.ui.input.mockResolvedValueOnce("local").mockResolvedValueOnce("http://localhost/v1");
+    await pi.commands.get("dynamic-models-config").handler("", ctx);
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ endpoints: [], external: true });
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Config changed"), "error");
+  });
+
 });

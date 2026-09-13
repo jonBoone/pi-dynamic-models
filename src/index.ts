@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { exec as execCallback } from "node:child_process";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -8,7 +9,7 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 
 const exec = promisify(execCallback);
 
@@ -27,26 +28,6 @@ const LOG_PATH = join(homedir(), ".pi", "agent", "dynamic-models.log");
 const DEBUG_ENABLED = /^(1|true|yes|on)$/i.test(
   process.env.PI_DYNAMIC_MODELS_DEBUG ?? "",
 );
-
-// Context window probing constants
-const PROBE_CACHE_PATH = join(
-  homedir(),
-  ".pi",
-  "agent",
-  "dynamic-models-cache.json",
-);
-const PROBE_LOW_BOUND = 1024;
-const PROBE_HIGH_BOUND = 2_097_152; // start probing here: 2M tokens
-const PROBE_MAX_BOUND = 8_388_608; // allow upward probing if 2M succeeds
-const PROBE_TIMEOUT_MS = 60_000;
-const PROBE_MAX_ITERATIONS = 16;
-const PROBE_RESOLUTION = 1024;
-
-// Common context window breakpoints (powers of 2 and common deployed sizes)
-const COMMON_CONTEXT_SIZES = [
-  1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304,
-  131072, 196608, 262144, 393216, 524288, 786432, 1048576, 1572864, 2097152,
-];
 
 interface DynamicModelsConfig {
   endpoints?: EndpointConfig[];
@@ -111,25 +92,6 @@ interface RefreshSummary {
   providerStatus: Record<string, ProviderStatus>;
   errors: string[];
   skipped: string[];
-}
-
-interface ProbeResult {
-  modelId: string;
-  contextWindow: number;
-  iterations: number;
-  durationMs: number;
-  fromCache?: boolean;
-}
-
-interface ProbeCacheEntry {
-  contextWindow: number;
-  discoveredAt: string;
-  endpointName: string;
-  modelId: string;
-}
-
-interface ProbeCache {
-  [cacheKey: string]: ProbeCacheEntry;
 }
 
 interface ModelsListResponse {
@@ -506,7 +468,7 @@ async function resolveValue(
       return process.env[value.slice(4)] || undefined;
     }
     if (value.startsWith("!")) {
-      const { stdout } = await exec(value.slice(1), { shell: true });
+      const { stdout } = await exec(value.slice(1));
       const trimmed = stdout.trim();
       return trimmed || undefined;
     }
@@ -516,7 +478,7 @@ async function resolveValue(
   if (value.literal !== undefined) return value.literal;
   if (value.env) return process.env[value.env] || undefined;
   if (value.command) {
-    const { stdout } = await exec(value.command, { shell: true });
+    const { stdout } = await exec(value.command);
     const trimmed = stdout.trim();
     return trimmed || undefined;
   }
@@ -566,6 +528,9 @@ async function fetchJson(
 
 function buildModelsUrl(endpoint: EndpointConfig): string {
   if (endpoint.modelsUrl) return endpoint.modelsUrl;
+  if (!endpoint.baseUrl?.trim()) {
+    throw new Error(`Endpoint ${endpoint.name} is missing 'baseUrl' or 'modelsUrl'`);
+  }
   const baseUrl = ensureTrailingSlash(trimTrailingSlashes(endpoint.baseUrl));
   const modelsPath = (endpoint.modelsPath || DEFAULT_MODELS_PATH).replace(
     /^\/+/,
@@ -591,308 +556,116 @@ function buildFetchHeaders(
   return headers;
 }
 
-// Context window probing utilities
-function getProbeCacheKey(endpoint: EndpointConfig, modelId: string): string {
-  return `${endpoint.name}:${modelId}`;
-}
-
-function isContextLimitError(error: unknown): boolean {
-  const msg = String(error).toLowerCase();
-  return (
-    msg.includes("context length") ||
-    msg.includes("maximum context") ||
-    msg.includes("too many tokens") ||
-    msg.includes("context window") ||
-    msg.includes("input is too long") ||
-    msg.includes("prompt is too long") ||
-    msg.includes("maximum prompt length") ||
-    msg.includes("context_limit") ||
-    msg.includes("token limit")
-  );
-}
-
-function generateTestPrompt(tokenCount: number): string {
-  const chunkSize = 256;
-  const chunks = Math.max(1, Math.ceil(tokenCount / chunkSize));
-  return Array.from(
-    { length: chunks },
-    (_, index) =>
-      `chunk ${index}: ${Array.from({ length: chunkSize }, () => "token").join(" ")}`,
-  ).join("\n");
-}
-
-function clampProbeSize(value: number): number {
-  return Math.max(PROBE_LOW_BOUND, Math.min(PROBE_MAX_BOUND, value));
-}
-
-function snapProbeSize(value: number): number {
-  const clamped = clampProbeSize(value);
-  return Math.max(
-    PROBE_LOW_BOUND,
-    Math.round(clamped / PROBE_RESOLUTION) * PROBE_RESOLUTION,
-  );
-}
-
-function getProbeBreakpoints(): number[] {
-  return COMMON_CONTEXT_SIZES.filter(
-    (size) => size >= PROBE_LOW_BOUND && size <= PROBE_HIGH_BOUND,
-  );
-}
-
-function getProbeBreakpointsDescending(): number[] {
-  return [...getProbeBreakpoints()].sort((a, b) => b - a);
-}
-
-async function readProbeCache(): Promise<ProbeCache> {
-  try {
-    const content = await readFile(PROBE_CACHE_PATH, "utf8");
-    return JSON.parse(content) as ProbeCache;
-  } catch {
-    return {};
-  }
-}
-
-async function writeProbeCache(cache: ProbeCache): Promise<void> {
-  await mkdir(dirname(PROBE_CACHE_PATH), { recursive: true });
-  await writeFile(PROBE_CACHE_PATH, JSON.stringify(cache, null, 2), "utf8");
-}
-
-async function resolveProbeHeaders(
-  endpoint: EndpointConfig,
-  modelId: string,
-): Promise<Record<string, string>> {
-  const override = endpoint.modelOverrides?.[modelId];
-  const defaultHeaders = await resolveHeaders(endpoint.defaults?.headers);
-  const overrideHeaders = await resolveHeaders(override?.headers);
-  return {
-    ...(defaultHeaders ?? {}),
-    ...(overrideHeaders ?? {}),
+async function configureEndpoints(ctx: ExtensionCommandContext): Promise<boolean> {
+  const path = getConfigPath();
+  const readCurrent = async () => {
+    try { return await readFile(path, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   };
-}
-
-async function testModelContext(
-  modelId: string,
-  endpoint: EndpointConfig,
-  tokenCount: number,
-): Promise<void> {
-  debugLog(
-    `probe request endpoint=${endpoint.name} model=${modelId} tokens≈${tokenCount.toLocaleString()}`,
-  );
-  const prompt = generateTestPrompt(tokenCount);
-  const authHeader = endpoint.authHeader === true;
-  const resolvedApiKey = await resolveValue(endpoint.apiKey);
-  const resolvedHeaders = await resolveHeaders(endpoint.headers);
-  const modelHeaders = await resolveProbeHeaders(endpoint, modelId);
-  const fetchHeaders = buildFetchHeaders(
-    { ...(resolvedHeaders ?? {}), ...modelHeaders },
-    resolvedApiKey,
-    authHeader,
-  );
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  const baseUrl = trimTrailingSlashes(endpoint.baseUrl);
-
-  try {
-    const url =
-      endpoint.api === "openai-responses"
-        ? `${baseUrl}/responses`
-        : `${baseUrl}/chat/completions`;
-    const body =
-      endpoint.api === "openai-responses"
-        ? {
-            model: modelId,
-            input: [
-              { role: "user", content: [{ type: "input_text", text: prompt }] },
-            ],
-            max_output_tokens: 1,
-            stream: true,
-          }
-        : {
-            model: modelId,
-            messages: [{ role: "user", content: prompt }],
-            max_tokens: 1,
-            stream: true,
-          };
-
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        ...fetchHeaders,
-        "Content-Type": "application/json",
-        Connection: "close",
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`HTTP ${response.status}: ${errorText}`);
-    }
-
-    debugLog(
-      `probe accepted endpoint=${endpoint.name} model=${modelId} tokens≈${tokenCount.toLocaleString()} aborting connection aggressively`,
-    );
-    controller.abort();
-    const cancelPromise = response.body?.cancel();
-    if (cancelPromise) {
-      void cancelPromise.catch((error) =>
-        debugLog(
-          `probe body cancel endpoint=${endpoint.name} model=${modelId} ignored error=${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
-    }
-  } finally {
-    clearTimeout(timeout);
+  const original = await readCurrent();
+  const parsed: unknown = original === undefined ? {} : JSON.parse(original);
+  if (!isRecord(parsed) || (parsed.endpoints !== undefined &&
+      (!Array.isArray(parsed.endpoints) || parsed.endpoints.some(
+        (endpoint) => !isRecord(endpoint) || typeof endpoint.name !== "string",
+      )))) {
+    throw new Error("Config must be an object with an endpoints array");
   }
-}
-
-async function probeContextWindow(
-  modelId: string,
-  endpoint: EndpointConfig,
-  options?: { force?: boolean },
-): Promise<ProbeResult> {
-  const force = options?.force === true;
-  const cacheKey = getProbeCacheKey(endpoint, modelId);
-  const cache = await readProbeCache();
-  const cached = cache[cacheKey];
-  if (!force && cached) {
-    debugLog(
-      `probe cache hit endpoint=${endpoint.name} model=${modelId} contextWindow=${cached.contextWindow}`,
-    );
-    return {
-      modelId,
-      contextWindow: cached.contextWindow,
-      iterations: 0,
-      durationMs: 0,
-      fromCache: true,
-    };
-  }
-
-  if (force && cached) {
-    debugLog(
-      `probe force refresh endpoint=${endpoint.name} model=${modelId} cachedContextWindow=${cached.contextWindow}`,
-    );
-  }
-
-  debugLog(
-    `probe start endpoint=${endpoint.name} model=${modelId} initial=${PROBE_HIGH_BOUND}`,
-  );
-  const startedAt = Date.now();
-  let iterations = 0;
-  let low = 0;
-  let high: number | undefined;
-
-  const runProbe = async (size: number): Promise<boolean> => {
-    iterations++;
-    try {
-      await testModelContext(modelId, endpoint, size);
-      return true;
-    } catch (error) {
-      if (!isContextLimitError(error)) {
-        throw new Error(
-          `Probe failed at ${size.toLocaleString()} tokens: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+  const config = parsed as DynamicModelsConfig;
+  const endpoints = [...(config.endpoints ?? [])];
+  const action = await ctx.ui.select("Dynamic model endpoints", ["Add endpoint", "Edit endpoint", "Remove endpoint"]);
+  if (!action) return false;
+  let index = -1;
+  if (action !== "Add endpoint") {
+    if (!endpoints.length) {
+      ctx.ui.notify("No endpoints configured yet", "info");
       return false;
     }
-  };
-
-  if (await runProbe(PROBE_HIGH_BOUND)) {
-    low = PROBE_HIGH_BOUND;
-    while (iterations < PROBE_MAX_ITERATIONS && low < PROBE_MAX_BOUND) {
-      const larger = snapProbeSize(Math.min(PROBE_MAX_BOUND, low * 2));
-      if (larger <= low) break;
-      debugLog(
-        `probe top-down success at ${low.toLocaleString()} tokens, trying larger ${larger.toLocaleString()}`,
-      );
-      if (await runProbe(larger)) {
-        low = larger;
-      } else {
-        high = larger;
-        break;
-      }
-    }
+    const labels = endpoints.map((endpoint, i) => `${i + 1}. ${endpoint.name}`);
+    const selected = await ctx.ui.select("Choose endpoint", labels);
+    if (!selected) return false;
+    index = labels.indexOf(selected);
+    if (index < 0) return false;
+  }
+  if (action === "Remove endpoint") {
+    if (!await ctx.ui.confirm("Remove endpoint", `Remove ${endpoints[index].name}?`)) return false;
+    endpoints.splice(index, 1);
   } else {
-    let failedAbove = PROBE_HIGH_BOUND;
-    for (const size of getProbeBreakpointsDescending()) {
-      if (size >= PROBE_HIGH_BOUND) continue;
-      debugLog(
-        `probe top-down failure above ${failedAbove.toLocaleString()} tokens, trying smaller ${size.toLocaleString()}`,
-      );
-      if (await runProbe(size)) {
-        low = size;
-        high = failedAbove;
-        break;
-      }
-      failedAbove = size;
-    }
-  }
-
-  if (low === 0) {
-    throw new Error(
-      `Probe failed even at ${PROBE_LOW_BOUND.toLocaleString()} tokens`,
-    );
-  }
-
-  while (
-    high !== undefined &&
-    high - low > PROBE_RESOLUTION &&
-    iterations < PROBE_MAX_ITERATIONS
-  ) {
-    const mid = snapProbeSize(Math.floor((low + high) / 2));
-    if (mid <= low || mid >= high) break;
-    debugLog(
-      `probe refine low=${low.toLocaleString()} high=${high.toLocaleString()} trying=${mid.toLocaleString()}`,
-    );
-    if (await runProbe(mid)) {
-      low = mid;
+    const endpoint: EndpointConfig = index < 0 ? { name: "" } : { ...endpoints[index] };
+    if (index < 0) {
+      const name = await ctx.ui.input("Endpoint name");
+      if (name === undefined) return false;
+      endpoint.name = name.trim();
+      const url = await ctx.ui.input("OpenAI-compatible base URL", "http://localhost:8000/v1");
+      if (url === undefined) return false;
+      endpoint.baseUrl = url.trim();
     } else {
-      high = mid;
+      const field = await ctx.ui.select(`Edit ${endpoint.name}`, ["Name", "Base URL", "Models URL", "Authentication", "API", "Enabled"]);
+      if (!field) return false;
+      if (field === "Name" || field === "Base URL" || field === "Models URL") {
+        const key = field === "Name" ? "name" : field === "Base URL" ? "baseUrl" : "modelsUrl";
+        const value = await ctx.ui.input(`New ${field.toLowerCase()}`, endpoint[key]);
+        if (value === undefined) return false;
+        if (key === "modelsUrl" && !value.trim()) delete endpoint.modelsUrl;
+        else endpoint[key] = value.trim();
+      } else if (field === "API") {
+        const api = await ctx.ui.select("Provider API", ["openai-completions", "openai-responses"]);
+        if (!api) return false;
+        endpoint.api = api as EndpointConfig["api"];
+      } else if (field === "Enabled") {
+        const enabled = await ctx.ui.select("Endpoint state", ["Enabled", "Disabled"]);
+        if (!enabled) return false;
+        endpoint.enabled = enabled === "Enabled";
+      }
+      if (field !== "Authentication") {
+        // Preserve all other endpoint settings, including custom headers and overrides.
+        return await saveEndpoint();
+      }
+    }
+    const auth = await ctx.ui.select("Authentication", ["None", "Bearer token from environment variable"]);
+    if (!auth) return false;
+    if (auth === "None") {
+      delete endpoint.apiKey;
+      endpoint.authHeader = false;
+    } else {
+      const env = await ctx.ui.input("API key environment variable", "OPENAI_API_KEY");
+      if (env === undefined) return false;
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(env.trim())) throw new Error("Enter a valid environment variable name");
+      endpoint.apiKey = { env: env.trim() };
+      endpoint.authHeader = true;
+    }
+    return await saveEndpoint();
+
+    async function saveEndpoint(): Promise<boolean> {
+      if (!endpoint.name || endpoints.some((other, i) => i !== index && other.name.trim() === endpoint.name)) {
+        throw new Error("Endpoint name must be nonempty and unique");
+      }
+      if (!endpoint.baseUrl && !endpoint.modelsUrl) throw new Error("An endpoint URL is required");
+      for (const url of [endpoint.baseUrl, endpoint.modelsUrl].filter(Boolean)) {
+        if (!["http:", "https:"].includes(new URL(url!).protocol)) throw new Error("Endpoint URLs must use HTTP or HTTPS");
+      }
+      if (index < 0) endpoints.push(endpoint);
+      else endpoints[index] = endpoint;
+      return await save();
     }
   }
+  return await save();
 
-  const closestBreakpoint = getProbeBreakpoints().find(
-    (size) => Math.abs(size - low) <= PROBE_RESOLUTION / 2,
-  );
-  const contextWindow = closestBreakpoint ?? low;
-  const result: ProbeResult = {
-    modelId,
-    contextWindow,
-    iterations,
-    durationMs: Date.now() - startedAt,
-  };
-  cache[cacheKey] = {
-    contextWindow,
-    discoveredAt: new Date().toISOString(),
-    endpointName: endpoint.name,
-    modelId,
-  };
-  await writeProbeCache(cache);
-  debugLog(
-    `probe complete endpoint=${endpoint.name} model=${modelId} contextWindow=${contextWindow} iterations=${iterations}`,
-  );
-  await appendLogLine(
-    "info",
-    `probe ${endpoint.name}/${modelId}: ${formatProbeResult(result)}`,
-  );
-  return result;
-}
-
-function formatProbeResult(result: ProbeResult): string {
-  return result.fromCache
-    ? `Context window: ${result.contextWindow.toLocaleString()} tokens (cached)`
-    : `Context window: ${result.contextWindow.toLocaleString()} tokens (probed in ${result.durationMs}ms, ${result.iterations} requests)`;
-}
-
-async function findConfiguredEndpoint(
-  providerName: string,
-): Promise<EndpointConfig | undefined> {
-  const config = await readConfig(getConfigPath());
-  return config.endpoints?.find(
-    (endpoint) =>
-      endpoint?.enabled !== false && endpoint.name?.trim() === providerName,
-  );
+  async function save(): Promise<boolean> {
+    await mkdir(dirname(path), { recursive: true });
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify({ ...config, endpoints }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      if (await readCurrent() !== original) throw new Error("Config changed while editing; reopen the command and try again");
+      await rename(temporary, path);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+    ctx.ui.notify(`Saved endpoints to ${path}`, "info");
+    return true;
+  }
 }
 
 function formatPrimitive(value: unknown): string {
@@ -904,9 +677,7 @@ function formatPrimitive(value: unknown): string {
 }
 
 function formatModelStatusLines(
-  providerName: string,
   model: JsonRecord,
-  probeCache: ProbeCache,
 ): string[] {
   const id = pickString(model.id) ?? "<unknown>";
   const name = pickString(model.name) ?? id;
@@ -919,18 +690,12 @@ function formatModelStatusLines(
   const cost = isRecord(model.cost) ? model.cost : undefined;
   const compat = isRecord(model.compat) ? model.compat : undefined;
   const headers = isRecord(model.headers) ? model.headers : undefined;
-  const probe = probeCache[`${providerName}:${id}`];
 
   const lines = [`- ${id}${name !== id ? ` (${name})` : ""}`];
   if (input) lines.push(`  input: ${input}`);
   if (reasoning !== undefined) lines.push(`  reasoning: ${reasoning}`);
   if (contextWindow !== undefined) {
     lines.push(`  contextWindow: ${contextWindow.toLocaleString()}`);
-  }
-  if (probe) {
-    lines.push(
-      `  probedContextWindow: ${probe.contextWindow.toLocaleString()} (${probe.discoveredAt})`,
-    );
   }
   if (maxTokens !== undefined) {
     lines.push(`  maxTokens: ${maxTokens.toLocaleString()}`);
@@ -956,7 +721,6 @@ function formatModelStatusLines(
 function formatProviderStatusLines(
   provider: string,
   summary: RefreshSummary,
-  probeCache: ProbeCache,
 ): string[] {
   const status = summary.providerStatus[provider];
   const models = [...(summary.providerModels[provider] ?? [])].sort((a, b) => {
@@ -977,7 +741,7 @@ function formatProviderStatusLines(
   }
 
   for (const model of models) {
-    lines.push(...formatModelStatusLines(provider, model, probeCache));
+    lines.push(...formatModelStatusLines(model));
   }
 
   return lines;
@@ -1193,6 +957,31 @@ export default async function (pi: ExtensionAPI) {
     await runRefresh({ reason: "session_start", ctx });
   });
 
+  let configuring = false;
+  pi.registerCommand("dynamic-models-config", {
+    description: "Add, edit, or remove endpoints and discover their models automatically",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        throw new Error("dynamic-models-config requires interactive mode");
+      }
+      if (configuring) {
+        ctx.ui.notify("Endpoint configuration is already open", "warning");
+        return;
+      }
+      configuring = true;
+      try {
+        if (await configureEndpoints(ctx)) {
+          if (refreshPromise) await refreshPromise;
+          await runRefresh({ reason: "command", ctx, notify: true });
+        }
+      } catch (error) {
+        ctx.ui.notify(`dynamic models: ${error instanceof Error ? error.message : String(error)}`, "error");
+      } finally {
+        configuring = false;
+      }
+    },
+  });
+
   pi.registerCommand("dynamic-models-reload", {
     description: "Reload dynamic model providers from dynamic-models.json",
     handler: async (_args, ctx) => {
@@ -1200,72 +989,9 @@ export default async function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("dynamic-models-probe-context", {
-    description:
-      "WARNING: may keep your backend busy for 15-30 minutes; prompt cancellation is unreliable",
-    handler: async (_args, ctx: ExtensionCommandContext) => {
-      const model = ctx.model;
-      if (!model) {
-        if (ctx.hasUI)
-          ctx.ui.notify("dynamic models: no current model selected", "warning");
-        return;
-      }
-
-      if (!managedProviders.has(model.provider)) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(
-            `dynamic models: current model ${model.provider}/${model.id} is not managed by this extension; no probing was attempted`,
-            "warning",
-          );
-        }
-        return;
-      }
-
-      const endpoint = await findConfiguredEndpoint(model.provider);
-      if (!endpoint) {
-        if (ctx.hasUI)
-          ctx.ui.notify(
-            `dynamic models: provider ${model.provider} is not in ${getConfigPath()}`,
-            "warning",
-          );
-        return;
-      }
-
-      if (!ctx.isIdle()) await ctx.waitForIdle();
-      if (ctx.hasUI)
-        ctx.ui.setWorkingMessage(
-          `Probing context window for ${model.provider}/${model.id}...`,
-        );
-
-      try {
-        const result = await probeContextWindow(model.id, endpoint, {
-          force: true,
-        });
-        const lines = [
-          `Model: ${model.provider}/${model.id}`,
-          formatProbeResult(result),
-          `Configured contextWindow in Pi: ${model.contextWindow.toLocaleString()} tokens`,
-        ];
-        if (ctx.hasUI) ctx.ui.notify(lines.join("\n"), "info");
-      } catch (error) {
-        const message = `dynamic models: probe failed for ${model.provider}/${model.id}: ${error instanceof Error ? error.message : String(error)}`;
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-        console.error(`[pi-dynamic-models] ${message}`);
-        debugLog(
-          `probe command failed provider=${model.provider} model=${model.id}`,
-          error,
-        );
-        await appendLogLine("error", message);
-      } finally {
-        if (ctx.hasUI) ctx.ui.setWorkingMessage();
-      }
-    },
-  });
-
   pi.registerCommand("dynamic-models-status", {
     description: "Show the last dynamic model discovery result",
     handler: async (_args, ctx: ExtensionCommandContext) => {
-      const probeCache = await readProbeCache();
       const lines = [
         `Config: ${lastSummary.configPath}`,
         `Loaded providers: ${lastSummary.loadedProviders.length > 0 ? lastSummary.loadedProviders.join(", ") : "none"}`,
@@ -1273,7 +999,7 @@ export default async function (pi: ExtensionAPI) {
 
       for (const provider of lastSummary.loadedProviders) {
         lines.push(
-          ...formatProviderStatusLines(provider, lastSummary, probeCache),
+          ...formatProviderStatusLines(provider, lastSummary),
         );
       }
 
@@ -1313,17 +1039,10 @@ export const __test__ = {
   buildFetchHeaders,
   buildModelDefinition,
   buildModelsUrl,
-  clampProbeSize,
-  findConfiguredEndpoint,
   formatModelStatusLines,
-  formatProbeResult,
   formatProviderStatusLines,
   formatSummary,
-  generateTestPrompt,
-  getProbeBreakpoints,
-  getProbeBreakpointsDescending,
   globToRegExp,
-  isContextLimitError,
   isLikelyEmbeddingModel,
   matchesExcludePatterns,
   matchesPatterns,
@@ -1334,14 +1053,9 @@ export const __test__ = {
   pickBoolean,
   pickNumber,
   pickString,
-  probeContextWindow,
-  readProbeCache,
   readConfig,
   resolveHeaders,
   resolveValue,
-  snapProbeSize,
-  testModelContext,
   trimTrailingSlashes,
   uniqueStrings,
-  writeProbeCache,
 };
