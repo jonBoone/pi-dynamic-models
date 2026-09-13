@@ -1,8 +1,8 @@
 {
   "endpoints": [
     {
-      "name": "octopus",
-      "baseUrl": "http://octopus:1234/v1",
+      "name": "EXAMPLE_SERVER",
+      "baseUrl": "http://EXAMPLE_SERVER:1234/v1",
       "authHeader": false,
       "defaults": {
         "reasoning": true,

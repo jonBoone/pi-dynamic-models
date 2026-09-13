@@ -189,9 +189,9 @@ Supported fields:
 {
   "endpoints": [
     {
-      "name": "octopus-oMLX",
-      "baseUrl": "http://octopus:8000/v1",
-      "apiKey": "env:OCTOPUS_API_KEY",
+      "name": "EXAMPLE_SERVER",
+      "baseUrl": "http://EXAMPLE_SERVER:8000/v1",
+      "apiKey": "env:EXAMPLE_SERVER_API_KEY",
       "authHeader": true,
       "defaults": {
         "reasoning": true,
@@ -234,7 +234,7 @@ use:
 
 ```json
 {
-  "apiKey": "env:OCTOPUS_API_KEY",
+  "apiKey": "env:EXAMPLE_SERVER_API_KEY",
   "authHeader": true
 }
 ```
@@ -247,7 +247,7 @@ If your endpoint expects something like `x-api-key`:
 {
   "authHeader": false,
   "headers": {
-    "x-api-key": "env:OCTOPUS_API_KEY"
+    "x-api-key": "env:EXAMPLE_SERVER_API_KEY"
   }
 }
 ```
@@ -256,7 +256,7 @@ If your endpoint expects something like `x-api-key`:
 
 ```json
 {
-  "apiKey": "!security find-generic-password -ws octopus-api-key",
+  "apiKey": "!security find-generic-password -ws EXAMPLE_SERVER_API_KEY",
   "authHeader": true
 }
 ```
