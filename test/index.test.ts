@@ -158,6 +158,80 @@ describe("pi-dynamic-models", () => {
     });
   });
 
+  it("reads reasoning and vision from a list-shaped capabilities array (mlx-serve style)", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { mod } = await loadModule({ endpoints: [] });
+    const { buildModelDefinition } = mod.__test__;
+
+    const definition = await buildModelDefinition(
+      {
+        id: "Qwen3.8-Flash-Next-Abliterated-MLX-Serve-mixed-4-8bit",
+        object: "model",
+        capabilities: [
+          "chat",
+          "tool_use",
+          "streaming",
+          "vision",
+          "reasoning",
+          "json_schema",
+        ],
+        input_modalities: ["text", "image", "video"],
+        context_length: 262144,
+      },
+      { name: "ds4-server", baseUrl: "http://127.0.0.1:18080/v1" },
+    );
+
+    expect(definition?.reasoning).toBe(true);
+    expect(definition?.input).toEqual(["text", "image"]);
+    expect(definition?.contextWindow).toBe(262144);
+  });
+
+  it("still detects vision when only a list-shaped capabilities array advertises it", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { mod } = await loadModule({ endpoints: [] });
+    const { buildModelDefinition } = mod.__test__;
+
+    const definition = await buildModelDefinition(
+      { id: "list-only", capabilities: ["chat", "vision"] },
+      { name: "local", baseUrl: "http://127.0.0.1:8080/v1" },
+    );
+
+    expect(definition?.input).toEqual(["text", "image"]);
+  });
+
+  it("lets defaults.reasoning win when a list-shaped capabilities array omits the name", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { mod } = await loadModule({ endpoints: [] });
+    const { buildModelDefinition } = mod.__test__;
+
+    const definition = await buildModelDefinition(
+      { id: "partial-list", capabilities: ["chat", "streaming"] },
+      {
+        name: "local",
+        baseUrl: "http://127.0.0.1:8080/v1",
+        defaults: { reasoning: true },
+      },
+    );
+
+    expect(definition?.reasoning).toBe(true);
+  });
+
+  it("keeps reading record-shaped capabilities", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { mod } = await loadModule({ endpoints: [] });
+    const { buildModelDefinition } = mod.__test__;
+
+    const definition = await buildModelDefinition(
+      { id: "record-shaped", capabilities: { vision: true, reasoning: true } },
+      { name: "local", baseUrl: "http://127.0.0.1:8080/v1" },
+    );
+
+    expect(definition?.reasoning).toBe(true);
+    // Pre-existing record-form behaviour: keys are mapped literally, so a
+    // record that lists only `vision` yields image without text.
+    expect(definition?.input).toContain("image");
+  });
+
   it("reads top-level context_length and top_provider metadata (ds4-style gateway)", async () => {
     vi.stubGlobal("fetch", vi.fn());
     const { mod } = await loadModule({ endpoints: [] });

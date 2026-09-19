@@ -114,7 +114,7 @@ Run `/dynamic-models-config` in an interactive Pi session:
 
 Changes are saved to the configured JSON path and discovery runs immediately. Cancel a dialog to leave the file unchanged. If discovery fails, the endpoint remains saved so you can correct it or retry with `/dynamic-models-reload`.
 
-Model IDs, context windows, output limits, input modalities, reasoning support, pricing, and compatibility flags are read from the model-list response when available. Missing values use defaults (128,000 context tokens, 16,384 output tokens, text input, no reasoning, and zero reported cost); these are fallback settings, not measured capabilities. The extension does not probe context limits or send test completions. Use the JSON configuration for custom headers, filters, and model overrides.
+Model IDs, context windows, output limits, input modalities, reasoning support, pricing, and compatibility flags are read from the model-list response when available. Missing values use defaults (128,000 context tokens, 16,384 output tokens, text input, no reasoning, and zero reported cost); these are fallback settings, not measured capabilities. The extension does not probe context limits or send test completions. Capability flags are read in either shape an endpoint may use: a map of booleans (`{ "vision": true }`) or a list of enabled names (`["chat", "vision"]`). Use the JSON configuration for custom headers, filters, and model overrides.
 
 New endpoints use the OpenAI chat completions API. For a Responses endpoint, change **API** to `openai-responses`. Authentication environment variables must be available to the running Pi process.
 

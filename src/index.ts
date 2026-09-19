@@ -108,6 +108,25 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Read one capability flag from either shape an endpoint may advertise it in:
+ * a record of booleans (`{ "vision": true }`) or a list of enabled names
+ * (`["chat", "vision"]`, as mlx-serve sends). Returns undefined when the field
+ * carries neither shape — and also when a list omits the name, since a partial
+ * list is not a reliable "no" and an explicit `defaults.reasoning` should still
+ * be able to win.
+ */
+function capabilityFlag(value: unknown, ...keys: string[]): boolean | undefined {
+  if (Array.isArray(value)) {
+    const names = value.map((entry) => String(entry).toLowerCase());
+    return keys.some((key) => names.includes(key.toLowerCase())) ? true : undefined;
+  }
+  if (isRecord(value)) {
+    return pickBoolean(...keys.map((key) => value[key]));
+  }
+  return undefined;
+}
+
 function getConfigPath(): string {
   return process.env.PI_DYNAMIC_MODELS_CONFIG || DEFAULT_CONFIG_PATH;
 }
@@ -257,6 +276,9 @@ function normalizeInputTypes(
     capabilities
       ? Object.keys(capabilities).filter((key) => Boolean(capabilities[key]))
       : undefined,
+    // List-form capabilities (`["chat", "vision"]`), which is a complete
+    // enumeration rather than a map of flags.
+    Array.isArray(raw.capabilities) ? raw.capabilities : undefined,
   ];
 
   const normalized = new Set<"text" | "image">();
@@ -371,9 +393,6 @@ async function buildModelDefinition(
     : undefined;
   const limits = isRecord(raw.limits) ? raw.limits : undefined;
   const metadata = isRecord(raw.metadata) ? raw.metadata : undefined;
-  const capabilities = isRecord(raw.capabilities)
-    ? raw.capabilities
-    : undefined;
   const topProvider = isRecord(raw.top_provider)
     ? raw.top_provider
     : undefined;
@@ -420,8 +439,7 @@ async function buildModelDefinition(
       raw.supports_reasoning,
       raw.supportsReasoning,
       raw.reasoning_capable,
-      capabilities?.reasoning,
-      capabilities?.thinking,
+      capabilityFlag(raw.capabilities, "reasoning", "thinking"),
     ) ??
     defaults?.reasoning ??
     false;
