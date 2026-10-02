@@ -96,7 +96,7 @@ pi install /absolute/path/to/pi-dynamic-models
 ```
 
 Run `/reload` in Pi after installing or changing the extension.
-Requires Node.js 22.19.0 or newer and `@earendil-works/pi-coding-agent`.
+Requires Node.js 22.19.0 or newer and pi 1.x (`@earendil-works/pi-coding-agent`). Validated against pi 1.0.0.
 
 To try the extension without installing it, run from this checkout:
 
