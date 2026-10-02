@@ -875,7 +875,7 @@ export default async function (pi: ExtensionAPI) {
               ),
               apiKey: runtimeApiKey,
               authHeader,
-              headers: resolvedHeaders,
+              headers: resolvedHeaders ?? {},
               api: endpoint.api ?? "openai-completions",
               models: models as never,
             });

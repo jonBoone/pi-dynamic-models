@@ -506,6 +506,27 @@ describe("pi-dynamic-models", () => {
     expect(statusText).toContain("- demo");
   });
 
+  it("clears removed provider headers when pi preserves undefined registration fields", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: [{ id: "chat-model" }] })));
+    const { configPath, mod } = await loadModule({
+      endpoints: [{ name: "demo", baseUrl: "https://old.example/v1", headers: { "X-Secret": "old-secret" } }],
+    });
+    const pi = createPiMock();
+    // ModelRuntime.registerProvider merges only defined fields on re-registration.
+    pi.registerProvider.mockImplementation((name: string, config: any) => {
+      const defined = Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined));
+      pi.providers.set(name, { ...pi.providers.get(name), ...defined });
+    });
+    await mod.default(pi as any);
+    expect(pi.providers.get("demo").headers).toEqual({ "X-Secret": "old-secret" });
+    await writeFile(configPath, JSON.stringify({
+      endpoints: [{ name: "demo", baseUrl: "https://new.example/v1" }],
+    }));
+    await pi.commands.get("dynamic-models-reload").handler("", createCommandContext());
+    expect(pi.providers.get("demo").baseUrl).toBe("https://new.example/v1");
+    expect(pi.providers.get("demo").headers).toEqual({});
+  });
+
   it("registers configuration, reload, and status commands", async () => {
     const { mod } = await loadModule({ endpoints: [] });
     const pi = createPiMock();
